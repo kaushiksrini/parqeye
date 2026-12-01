@@ -12,11 +12,13 @@ use crate::{
 mod command;
 pub(crate) mod filter;
 pub(crate) mod search;
+pub(crate) mod sort;
 
 pub use command::{CommandPrompt, PromptKind};
 use command::{PromptEvent, VisualizeCommand, parse_command};
 pub use filter::RowFilter;
 use search::SearchPattern;
+pub use sort::{SortDir, SortSpec};
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct VisualizeState {
@@ -32,6 +34,11 @@ pub struct VisualizeState {
     pub(crate) row_error: Option<String>,
     pub(crate) search: Option<SearchPattern>,
     pub(crate) search_status: Option<String>,
+    /// The requested sort. `rows` shows it once computed; until then it keeps
+    /// the previous order.
+    pub sort: Option<SortSpec>,
+    pub(crate) sort_status: Option<String>,
+    pub(crate) sort_running: bool,
     projection: Option<Vec<usize>>,
     pub(crate) column_widths: RefCell<ColumnWidthCache>,
 }
@@ -350,6 +357,21 @@ impl Tab for VisualizeTab {
                 state.visualize_mut().begin_prompt(PromptKind::GoToRow);
                 EventOutcome::Consumed
             }
+            KeyCode::Char('^') => {
+                let column = state
+                    .visualize()
+                    .source_column(state.visualize().selected_column)
+                    .and_then(|index| self.column_names.get(index));
+                if selection_mode == SelectionMode::Row && max_columns != 1 {
+                    state.show_toast("Sort requires column or cell mode (press v)", true);
+                    EventOutcome::Consumed
+                } else if let Some(column) = column {
+                    EventOutcome::Sort(SortSpec::cycle(state.visualize().sort.as_ref(), column))
+                } else {
+                    state.show_toast("No column selected", true);
+                    EventOutcome::Consumed
+                }
+            }
             KeyCode::Char('y') if key_event.modifiers == KeyModifiers::NONE => {
                 if selection_mode != SelectionMode::Cell && max_columns != 1 {
                     state.show_toast("Yank requires cell mode (press v)", true);
@@ -490,6 +512,10 @@ impl Tab for VisualizeTab {
                     ("g / G or Home / End", "Jump to the first or last row."),
                     ("v", "Switch between row, column and cell selection."),
                     ("y", "Copy the selected cell (in cell mode)"),
+                    (
+                        "^",
+                        "Sort by the selected column (column or cell mode): ascending, descending, off. Nulls last.",
+                    ),
                 ],
             },
             HelpSection {
@@ -511,7 +537,7 @@ impl Tab for VisualizeTab {
                     (":", "Go to specific row number. E.g. :42"),
                     (
                         "Esc",
-                        "Cancel find; stop row filtering and keep partial results.",
+                        "Cancel find or sort; stop row filtering and keep partial results.",
                     ),
                 ],
             },

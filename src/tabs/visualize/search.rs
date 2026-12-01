@@ -3,10 +3,13 @@
 use crate::file::sample_data::ParquetSampleData;
 use crate::{
     jobs::{Task, Worker},
-    view::RowIndex,
+    view::{RowIndex, SortedRows},
 };
 use regex::{Regex, RegexBuilder};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{
+    Arc, Weak,
+    atomic::{AtomicBool, AtomicUsize, Ordering},
+};
 
 const CHUNK_ROWS: usize = 2_000;
 
@@ -81,37 +84,72 @@ impl Task for SearchRequest {
     }
 }
 
+/// Chunks are keyed by file row, except in a sorted view, where consecutive
+/// view rows are scattered through the file. There a chunk holds consecutive
+/// *view* positions of one permutation, so stepping through the sort order
+/// does not re-read a file chunk per row.
 #[derive(Default)]
 pub(crate) struct ChunkCache {
     path: String,
     columns: Vec<String>,
+    sorted: Option<Weak<SortedRows>>,
     start: usize,
     rows: Vec<Vec<String>>,
 }
 
 impl ChunkCache {
     fn prepare(&mut self, request: &SearchRequest) {
-        if self.path != request.path || self.columns != request.columns {
+        let sorted = match &request.rows {
+            RowIndex::Sorted(sorted) => Some(Arc::downgrade(sorted)),
+            _ => None,
+        };
+        let same_order = match (&self.sorted, &sorted) {
+            (None, None) => true,
+            (Some(a), Some(b)) => a.ptr_eq(b),
+            _ => false,
+        };
+        if self.path != request.path || self.columns != request.columns || !same_order {
             self.path.clone_from(&request.path);
             self.columns.clone_from(&request.columns);
+            self.sorted = sorted;
             self.rows.clear();
         }
     }
 
-    fn row(&mut self, request: &SearchRequest, row: usize) -> Result<&[String], String> {
-        if row < self.start || row >= self.start + self.rows.len() {
-            let start = row / CHUNK_ROWS * CHUNK_ROWS;
-            let rows = ParquetSampleData::search_rows(
-                &request.path,
-                start,
-                CHUNK_ROWS.min(request.total_rows - start),
-                &request.columns,
-            )?;
+    /// Cells of the row at view position `view_row`, whose file row is `row`.
+    fn row(
+        &mut self,
+        request: &SearchRequest,
+        view_row: usize,
+        row: usize,
+    ) -> Result<&[String], String> {
+        let key = if let RowIndex::Sorted(_) = &request.rows {
+            view_row
+        } else {
+            row
+        };
+        if key < self.start || key >= self.start + self.rows.len() {
+            let start = key / CHUNK_ROWS * CHUNK_ROWS;
+            let rows = if let RowIndex::Sorted(sorted) = &request.rows {
+                let end = (start + CHUNK_ROWS).min(sorted.order.len());
+                let ids: Vec<usize> = sorted.order[start..end]
+                    .iter()
+                    .map(|&r| r as usize)
+                    .collect();
+                crate::file::rows::selected_rows(&request.path, &ids, &request.columns)?
+            } else {
+                ParquetSampleData::search_rows(
+                    &request.path,
+                    start,
+                    CHUNK_ROWS.min(request.total_rows - start),
+                    &request.columns,
+                )?
+            };
             self.start = start;
             self.rows = rows;
         }
         self.rows
-            .get(row - self.start)
+            .get(key - self.start)
             .map(Vec::as_slice)
             .ok_or_else(|| "Unable to read search row".into())
     }
@@ -155,7 +193,7 @@ fn find(
     }
     let mut filtered = match &request.rows {
         RowIndex::Filtered(rows) => Some((rows, rows.iter())),
-        RowIndex::All => None,
+        RowIndex::All | RowIndex::Sorted(_) => None,
     };
     let mut last_position: Option<usize> = None;
     let mut row = 0;
@@ -190,12 +228,15 @@ fn find(
                 }
                 .ok_or("Invalid visible row")? as usize
             } else {
-                view_row
+                request
+                    .rows
+                    .file_row(view_row)
+                    .ok_or("Invalid visible row")?
             };
             current_row.store(row + 1, Ordering::Relaxed);
             last_position = Some(view_row);
         }
-        let values = cache.row(request, row)?;
+        let values = cache.row(request, view_row, row)?;
         if cancel.load(Ordering::Relaxed) {
             return Ok(None);
         }
@@ -236,6 +277,7 @@ mod tests {
         ChunkCache {
             path: request.path.clone(),
             columns: request.columns.clone(),
+            sorted: None,
             start: 0,
             rows: [["error one", "ÉRROR"], ["ok", "error two"], ["NULL", "ok"]]
                 .into_iter()

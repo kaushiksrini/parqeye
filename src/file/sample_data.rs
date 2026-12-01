@@ -1,7 +1,7 @@
 use std::cell::{Cell, Ref, RefCell};
 use std::sync::{Arc, Once, Weak};
 
-use crate::view::RowIndex;
+use crate::view::{RowIndex, SortedRows};
 use polars::prelude::*;
 
 type LoadedRows = (Vec<Vec<String>>, Vec<String>);
@@ -30,6 +30,35 @@ impl RowWindow {
     }
 }
 
+/// Which scattered index the loaded window was read for. Weak references let
+/// a progressively growing index mutate without cloning it merely because the
+/// viewport is cached.
+#[derive(Debug)]
+enum WindowIdentity {
+    Filtered(Weak<roaring::RoaringTreemap>),
+    Sorted(Weak<SortedRows>),
+}
+
+impl WindowIdentity {
+    fn of(index: &RowIndex) -> Option<Self> {
+        match index {
+            RowIndex::All => None,
+            RowIndex::Filtered(rows) => Some(Self::Filtered(Arc::downgrade(rows))),
+            RowIndex::Sorted(rows) => Some(Self::Sorted(Arc::downgrade(rows))),
+        }
+    }
+
+    fn is(&self, index: &RowIndex) -> bool {
+        match (self, index) {
+            (Self::Filtered(cached), RowIndex::Filtered(rows)) => {
+                cached.ptr_eq(&Arc::downgrade(rows))
+            }
+            (Self::Sorted(cached), RowIndex::Sorted(rows)) => cached.ptr_eq(&Arc::downgrade(rows)),
+            _ => false,
+        }
+    }
+}
+
 /// A lazily-loaded, memory-bounded view over a parquet file's rows.
 #[derive(Debug, Default)]
 pub struct ParquetSampleData {
@@ -38,9 +67,7 @@ pub struct ParquetSampleData {
     pub total_columns: usize,
     pub total_rows: usize,
     window: RefCell<RowWindow>,
-    // A weak identity lets a progressively growing index mutate without
-    // cloning its entire bitmap merely because the viewport is cached.
-    window_index: RefCell<Option<Weak<roaring::RoaringTreemap>>>,
+    window_index: RefCell<Option<WindowIdentity>>,
     window_file_rows: RefCell<Vec<usize>>,
 }
 
@@ -155,15 +182,16 @@ impl ParquetSampleData {
         }
     }
 
-    /// Filtered windows contain view positions, with file identities held in the
-    /// row index. Keep roughly three screens, using Parquet row selection.
+    /// Filtered and sorted windows contain view positions, with file identities
+    /// held in the row index. Keep roughly three screens, using Parquet row
+    /// selection.
     pub(crate) fn ensure_view_loaded(
         &self,
         index: &RowIndex,
         start: usize,
         len: usize,
     ) -> Result<(), String> {
-        let RowIndex::Filtered(bitmap) = index else {
+        let Some(identity) = WindowIdentity::of(index) else {
             self.ensure_loaded(start, len);
             return Ok(());
         };
@@ -174,7 +202,7 @@ impl ParquetSampleData {
                 .window_index
                 .borrow()
                 .as_ref()
-                .is_some_and(|cached| cached.ptr_eq(&Arc::downgrade(bitmap)));
+                .is_some_and(|cached| cached.is(index));
             // Appended matches leave existing view positions intact. Validate
             // only the bounded cached window when the bitmap identity changes.
             if same_identity
@@ -185,7 +213,7 @@ impl ParquetSampleData {
                     .enumerate()
                     .all(|(i, &row)| index.file_row(self.window.borrow().start + i) == Some(row))
             {
-                *self.window_index.borrow_mut() = Some(Arc::downgrade(bitmap));
+                *self.window_index.borrow_mut() = Some(identity);
                 return Ok(());
             }
         }
@@ -201,7 +229,7 @@ impl ParquetSampleData {
             rows,
         };
         *self.window_file_rows.borrow_mut() = ids;
-        *self.window_index.borrow_mut() = Some(Arc::downgrade(bitmap));
+        *self.window_index.borrow_mut() = Some(identity);
         Ok(())
     }
 

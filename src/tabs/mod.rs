@@ -20,6 +20,8 @@ pub enum EventOutcome {
     Bubble,
     CopyCell,
     FilterRows(String),
+    /// Apply this sort, or clear the sort when None.
+    Sort(Option<crate::tabs::visualize::SortSpec>),
     FindCell {
         backwards: bool,
         include_current: bool,

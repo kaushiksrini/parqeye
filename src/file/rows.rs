@@ -22,7 +22,29 @@ pub(crate) fn project(
     Ok(builder.with_projection(mask).with_batch_size(BATCH_ROWS))
 }
 
+/// Formatted rows for distinct file row `ids`, returned in the order given.
+/// Parquet row selection reads in file order, so a sorted view's ids are
+/// fetched ascending and then put back in view order.
 pub(crate) fn selected_rows(
+    path: &str,
+    ids: &[usize],
+    names: &[String],
+) -> Result<Vec<Vec<String>>, String> {
+    if ids.is_sorted() {
+        return selected_rows_ascending(path, ids, names);
+    }
+    let mut by_row: Vec<usize> = (0..ids.len()).collect();
+    by_row.sort_unstable_by_key(|&i| ids[i]);
+    let ascending: Vec<usize> = by_row.iter().map(|&i| ids[i]).collect();
+    let fetched = selected_rows_ascending(path, &ascending, names)?;
+    let mut rows = vec![Vec::new(); ids.len()];
+    for (row, position) in fetched.into_iter().zip(by_row) {
+        rows[position] = row;
+    }
+    Ok(rows)
+}
+
+fn selected_rows_ascending(
     path: &str,
     ids: &[usize],
     names: &[String],
@@ -144,6 +166,17 @@ mod tests {
                 actual,
                 ids.iter().map(|&r| expected[r].clone()).collect::<Vec<_>>(),
                 "{file}"
+            );
+            // Sorted views request rows out of file order.
+            let reversed: Vec<_> = ids.iter().rev().copied().collect();
+            let actual = selected_rows(&path, &reversed, &data.flattened_columns).unwrap();
+            assert_eq!(
+                actual,
+                reversed
+                    .iter()
+                    .map(|&r| expected[r].clone())
+                    .collect::<Vec<_>>(),
+                "{file} reversed"
             );
         }
     }

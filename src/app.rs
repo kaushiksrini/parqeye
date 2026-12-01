@@ -8,7 +8,8 @@ use crate::file::parquet_ctx::ParquetCtx;
 use crate::jobs::WorkerEvent;
 use crate::tabs::visualize::filter::{FilterRequest, FilterUpdate, FilterWorker, RowFilter};
 use crate::tabs::visualize::search::{SearchRequest, SearchWorker};
-use crate::tabs::visualize::{SelectionMode, VisualizeState};
+use crate::tabs::visualize::sort::{SortRequest, SortWorker};
+use crate::tabs::visualize::{SelectionMode, SortDir, SortSpec, VisualizeState};
 use crate::tabs::{EventOutcome, TabManager};
 use crate::view::RowIndex;
 
@@ -28,6 +29,7 @@ pub struct AppRenderView<'a> {
     tabs: &'a TabManager,
     pub state: &'a AppState,
     pub(crate) escape_action: Option<&'static str>,
+    pub(crate) search_running: bool,
 }
 
 impl<'a> AppRenderView<'a> {
@@ -44,11 +46,12 @@ impl<'a> AppRenderView<'a> {
                 Some("Cancel")
             } else if app.filter_worker.is_running() {
                 Some("Stop")
-            } else if app.search_worker.is_running() {
+            } else if app.search_worker.is_running() || app.sort_worker.is_running() {
                 Some("Cancel")
             } else {
                 None
             },
+            search_running: app.search_worker.is_running(),
         }
     }
 
@@ -76,6 +79,12 @@ pub struct App<'a> {
     filter_worker: FilterWorker,
     filter_started_at: Instant,
     filter_base: Option<FilterBase>,
+    /// Matches of a filter running over a sorted view. They are collected off
+    /// screen and narrow the sorted rows when the filter ends, so the view
+    /// never flips to file order and back.
+    filter_pending: Option<roaring::RoaringTreemap>,
+    sort_worker: SortWorker,
+    sort_started_at: Instant,
 }
 
 /// Kept only while a query runs, for read errors and superseding submissions.
@@ -298,6 +307,9 @@ impl<'a> App<'a> {
             filter_worker: FilterWorker::default(),
             filter_started_at: Instant::now(),
             filter_base: None,
+            filter_pending: None,
+            sort_worker: SortWorker::default(),
+            sort_started_at: Instant::now(),
         }
     }
 
@@ -305,6 +317,7 @@ impl<'a> App<'a> {
         while !self.exit {
             self.poll_search();
             self.poll_filter();
+            self.poll_sort();
             self.prepare_viewport(terminal.size()?);
 
             let render_view = AppRenderView::from_app(self);
@@ -383,7 +396,10 @@ impl<'a> App<'a> {
             .toast
             .as_ref()
             .map(|toast| toast.expires_at.saturating_duration_since(Instant::now()));
-        let timeout = if self.search_worker.is_running() || self.filter_worker.is_running() {
+        let timeout = if self.search_worker.is_running()
+            || self.filter_worker.is_running()
+            || self.sort_worker.is_running()
+        {
             Some(timeout.map_or(Duration::from_millis(50), |timeout| {
                 timeout.min(Duration::from_millis(50))
             }))
@@ -448,16 +464,21 @@ impl<'a> App<'a> {
             if key_event.code == KeyCode::Esc {
                 if self.filter_worker.is_running() {
                     self.cancel_filter();
+                } else if self.sort_worker.is_running() {
+                    self.cancel_sort();
                 }
                 return;
             }
         }
-        if key_event.code == KeyCode::Esc
-            && self.filter_worker.is_running()
-            && self.state.visualize().prompt().is_none()
-        {
-            self.cancel_filter();
-            return;
+        if key_event.code == KeyCode::Esc && self.state.visualize().prompt().is_none() {
+            if self.filter_worker.is_running() {
+                self.cancel_filter();
+                return;
+            }
+            if self.sort_worker.is_running() {
+                self.cancel_sort();
+                return;
+            }
         }
         let outcome = self
             .tabs
@@ -468,6 +489,10 @@ impl<'a> App<'a> {
             EventOutcome::Consumed => return,
             EventOutcome::FilterRows(expression) => {
                 self.start_filter(expression);
+                return;
+            }
+            EventOutcome::Sort(spec) => {
+                self.set_sort(spec);
                 return;
             }
             EventOutcome::FindCell {
@@ -550,6 +575,7 @@ impl<'a> App<'a> {
     fn exit(&mut self) {
         self.search_worker.cancel();
         self.filter_worker.cancel();
+        self.sort_worker.cancel();
         self.exit = true;
     }
 
@@ -563,14 +589,29 @@ impl<'a> App<'a> {
         let scanned = self.filter_worker.current_row();
         self.filter_worker.cancel();
         self.filter_base = None;
+        if let Some(pending) = self.filter_pending.take() {
+            self.narrow_sorted(pending);
+        }
         let total = self.parquet_ctx.sample_data.total_rows;
         let visualize = self.state.visualize_mut();
         visualize.filter_running = false;
         visualize.row_results_incomplete = true;
         visualize.filter_status = Some(format!("Partial · stopped at row {scanned}/{total}"));
+        self.resort_if_needed();
+    }
+
+    /// Keep the sorted order but only the rows a filter matched.
+    fn narrow_sorted(&mut self, keep: roaring::RoaringTreemap) {
+        let keep = std::sync::Arc::new(keep);
+        let rows = match &self.state.visualize().rows {
+            RowIndex::Sorted(sorted) => RowIndex::narrow_sorted(sorted, keep),
+            _ => RowIndex::Filtered(keep),
+        };
+        self.apply_row_index(rows);
     }
 
     fn restore_filter_base(&mut self) {
+        self.filter_pending = None;
         if let Some(base) = self.filter_base.take() {
             self.apply_row_index(base.rows);
             let visualize = self.state.visualize_mut();
@@ -585,6 +626,9 @@ impl<'a> App<'a> {
         // prefix that happened to arrive from the superseded query.
         self.restore_filter_base();
         self.search_worker.cancel();
+        // A pending sort would be computed over rows about to change. Keep the
+        // request; it re-runs over the filtered rows once the filter ends.
+        self.stop_sort_job();
         self.state.visualize_mut().filter_running = false;
         if expression.is_empty() {
             self.apply_row_index(RowIndex::All);
@@ -592,12 +636,14 @@ impl<'a> App<'a> {
             visualize.row_filters.clear();
             visualize.row_results_incomplete = false;
             visualize.filter_status = None;
+            self.resort_if_needed();
             return;
         }
         let pattern = match crate::tabs::visualize::search::SearchPattern::new(&expression) {
             Ok(pattern) => pattern,
             Err(error) => {
                 self.state.show_toast(error, true);
+                self.resort_if_needed();
                 return;
             }
         };
@@ -618,17 +664,22 @@ impl<'a> App<'a> {
             filters: visualize.row_filters.clone(),
             incomplete: visualize.row_results_incomplete,
         };
+        let sorted = visualize.rows.is_sorted();
         let request = FilterRequest {
             path: self.parquet_ctx.file_path.clone(),
             columns,
-            rows: visualize.rows.clone(),
+            rows: visualize.rows.unsorted(),
             pattern,
         };
         match self.filter_worker.start(request) {
             Ok(()) => {
                 self.filter_base = Some(base);
                 self.filter_started_at = Instant::now();
-                self.apply_row_index(RowIndex::Filtered(std::sync::Arc::default()));
+                if sorted {
+                    self.filter_pending = Some(roaring::RoaringTreemap::new());
+                } else {
+                    self.apply_row_index(RowIndex::Filtered(std::sync::Arc::default()));
+                }
                 let visualize = self.state.visualize_mut();
                 visualize.row_filters.push(filter);
                 visualize.filter_running = true;
@@ -637,7 +688,8 @@ impl<'a> App<'a> {
             }
             Err(error) => {
                 self.state.visualize_mut().filter_status =
-                    Some(format!("Row filter failed: {error}"))
+                    Some(format!("Row filter failed: {error}"));
+                self.resort_if_needed();
             }
         }
     }
@@ -671,6 +723,10 @@ impl<'a> App<'a> {
         if update.rows.is_empty() {
             return;
         }
+        if let Some(pending) = &mut self.filter_pending {
+            *pending |= update.rows;
+            return;
+        }
         let visualize = self.state.visualize_mut();
         if let RowIndex::Filtered(rows) = &mut visualize.rows {
             *std::sync::Arc::make_mut(rows) |= update.rows;
@@ -692,7 +748,12 @@ impl<'a> App<'a> {
                     self.state.visualize_mut().filter_running = false;
                     match result {
                         Ok(result) => {
-                            self.apply_row_index(result.rows);
+                            match (self.filter_pending.take(), result.rows) {
+                                (Some(_), RowIndex::Filtered(rows)) => {
+                                    self.narrow_sorted(std::sync::Arc::unwrap_or_clone(rows))
+                                }
+                                (_, rows) => self.apply_row_index(rows),
+                            }
                             let incomplete =
                                 self.filter_base.take().is_some_and(|base| base.incomplete);
                             let visualize = self.state.visualize_mut();
@@ -709,6 +770,7 @@ impl<'a> App<'a> {
                                 Some(format!("Row filter failed: {error}"));
                         }
                     }
+                    self.resort_if_needed();
                     break;
                 }
             }
@@ -724,9 +786,145 @@ impl<'a> App<'a> {
         let frame = (elapsed.as_millis() / 100 % FRAMES.len() as u128) as usize;
         let scanned = self.filter_worker.current_row();
         let total = self.parquet_ctx.sample_data.total_rows;
-        let count = self.state.visualize().rows.len(total);
+        let count = self.filter_pending.as_ref().map_or_else(
+            || self.state.visualize().rows.len(total),
+            |pending| pending.len() as usize,
+        );
         self.state.visualize_mut().filter_status = Some(format!(
             "{} {count} matches so far · Row {scanned}/{total} · {:.1}s",
+            FRAMES[frame],
+            elapsed.as_secs_f32(),
+        ));
+    }
+
+    /// `^`: request a sort, or clear it when `spec` is None. The current rows
+    /// stay on screen until the new order is ready.
+    fn set_sort(&mut self, spec: Option<SortSpec>) {
+        if self.filter_worker.is_running() {
+            self.state
+                .show_toast("Wait for the row filter to finish (Esc stops it)", true);
+            return;
+        }
+        self.stop_sort_job();
+        let visualize = self.state.visualize_mut();
+        visualize.sort_status = None;
+        visualize.sort = spec;
+        if visualize.sort.is_none() {
+            let rows = visualize.rows.unsorted();
+            if !rows.same_rows(&self.state.visualize().rows) {
+                self.apply_row_index(rows);
+                self.show_top_of_view();
+            }
+            return;
+        }
+        self.start_sort_job();
+    }
+
+    /// Scroll the Visualize table to its first row. Offsets are shared by all
+    /// tabs, so a job finishing while another tab is open leaves it alone;
+    /// switching tabs already resets them.
+    fn show_top_of_view(&mut self) {
+        if self.tabs.active_tab().to_string() == "Visualize" {
+            self.state.jump_to_top();
+        }
+    }
+
+    fn stop_sort_job(&mut self) {
+        self.sort_worker.cancel();
+        self.state.visualize_mut().sort_running = false;
+    }
+
+    fn cancel_sort(&mut self) {
+        self.poll_sort();
+        if !self.sort_worker.is_running() {
+            return;
+        }
+        self.stop_sort_job();
+        let visualize = self.state.visualize_mut();
+        visualize.sort = SortSpec::applied(&visualize.rows);
+        visualize.sort_status = None;
+        self.state.show_toast("Sort cancelled", false);
+    }
+
+    /// Re-sort after the visible row set changed in a way the current
+    /// permutation cannot follow, such as clearing filters.
+    fn resort_if_needed(&mut self) {
+        let visualize = self.state.visualize();
+        if visualize.sort.is_some()
+            && !self.sort_worker.is_running()
+            && !self.filter_worker.is_running()
+            && SortSpec::applied(&visualize.rows) != visualize.sort
+        {
+            self.start_sort_job();
+        }
+    }
+
+    fn start_sort_job(&mut self) {
+        let Some(spec) = self.state.visualize().sort.clone() else {
+            return;
+        };
+        if self.parquet_ctx.sample_data_error.is_some() {
+            let visualize = self.state.visualize_mut();
+            visualize.sort = None;
+            visualize.sort_status = Some("Sort unavailable: preview could not be read".into());
+            return;
+        }
+        let request = SortRequest {
+            path: self.parquet_ctx.file_path.clone(),
+            column: spec.column.clone(),
+            descending: spec.dir == SortDir::Descending,
+            rows: self.state.visualize().rows.unsorted(),
+            total_rows: self.parquet_ctx.sample_data.total_rows,
+        };
+        match self.sort_worker.start(request) {
+            Ok(()) => {
+                self.sort_started_at = Instant::now();
+                self.state.visualize_mut().sort_running = true;
+                self.update_sort_progress();
+            }
+            Err(error) => self.sort_failed(error.to_string()),
+        }
+    }
+
+    fn sort_failed(&mut self, error: String) {
+        let visualize = self.state.visualize_mut();
+        visualize.sort_running = false;
+        visualize.sort = SortSpec::applied(&visualize.rows);
+        visualize.sort_status = Some(format!("Sort failed: {error}"));
+    }
+
+    fn poll_sort(&mut self) {
+        if let Some(result) = self.sort_worker.poll() {
+            self.state.visualize_mut().sort_running = false;
+            match result {
+                Ok(rows) => {
+                    // A new order starts at its top, so the first rows on
+                    // screen are the smallest (or largest) values. Keeping the
+                    // cursor's record would land mid-column and look unsorted.
+                    self.apply_row_index(rows);
+                    self.show_top_of_view();
+                    self.state.visualize_mut().sort_status = None;
+                }
+                Err(error) => self.sort_failed(error),
+            }
+        } else if self.sort_worker.is_running() {
+            self.update_sort_progress();
+        }
+    }
+
+    fn update_sort_progress(&mut self) {
+        const FRAMES: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
+        let elapsed = self.sort_started_at.elapsed();
+        let frame = (elapsed.as_millis() / 100 % FRAMES.len() as u128) as usize;
+        let total = self.parquet_ctx.sample_data.total_rows;
+        let scanned = self.sort_worker.current_row().min(total);
+        let visualize = self.state.visualize_mut();
+        let column = visualize
+            .sort
+            .as_ref()
+            .map_or("", |spec| spec.column.as_str());
+        visualize.sort_status = Some(format!(
+            "{} Sorting by {column} · Row {scanned}/{total} · {:.1}s",
             FRAMES[frame],
             elapsed.as_secs_f32(),
         ));
@@ -2630,5 +2828,320 @@ mod tests {
         // e.g. the terminal was widened, so fewer columns need scrolling.
         state.set_max_horizontal_offset(4);
         assert_eq!(state.horizontal_offset(), 4);
+    }
+
+    mod sorting {
+        use super::*;
+        use crate::tabs::visualize::sort::tests::{ROWS, expected, fixture};
+
+        fn press_sort(app: &mut App<'_>) {
+            app.handle_key_event(KeyCode::Char('^').into());
+        }
+        fn finish_sort(app: &mut App<'_>) {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while app.sort_worker.is_running() {
+                assert!(Instant::now() < deadline, "sort did not finish");
+                app.poll_sort();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(!app.state.visualize().sort_running);
+        }
+        fn finish_search(app: &mut App<'_>) {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while app.search_worker.is_running() {
+                assert!(Instant::now() < deadline, "search did not finish");
+                app.poll_search();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        fn file_rows(app: &App<'_>) -> Vec<usize> {
+            let rows = &app.state.visualize().rows;
+            (0..rows.len(ROWS))
+                .map(|p| rows.file_row(p).unwrap())
+                .collect()
+        }
+        fn cursor_file_row(app: &App<'_>) -> usize {
+            app.state
+                .visualize()
+                .rows
+                .file_row(app.state.vertical_offset())
+                .unwrap()
+        }
+        fn screen(app: &mut App<'_>, width: u16, height: u16) -> Vec<String> {
+            app.prepare_viewport(Size::new(width, height));
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            terminal
+                .draw(|frame| crate::ui::render_app(&AppRenderView::from_app(app), frame))
+                .unwrap();
+            let buffer = terminal.backend().buffer();
+            (0..height)
+                .map(|y| (0..width).map(|x| buffer[(x, y)].symbol()).collect())
+                .collect()
+        }
+        fn select_column(app: &mut App<'_>, column: usize) {
+            let visualize = app.state.visualize_mut();
+            visualize.selection_mode = SelectionMode::Cell;
+            visualize.selected_column = column;
+        }
+
+        #[test]
+        fn each_sort_order_starts_at_its_top_with_file_rows_and_direction_shown() {
+            let fixture = fixture();
+            let ctx = ParquetCtx::from_file(fixture.0.to_str().unwrap()).unwrap();
+            let mut app = App::new(&ctx);
+            app.prepare_viewport(Size::new(120, 14));
+
+            press_sort(&mut app);
+            assert!(app.state.toast().unwrap().is_error);
+            assert!(app.state.visualize().sort.is_none());
+
+            select_column(&mut app, 1);
+            app.state
+                .jump_to_row(10, app.state.visible_data_rows(), ROWS);
+            press_sort(&mut app);
+            assert!(app.state.visualize().sort_running);
+            // The previous order stays on screen while the sort runs.
+            assert!(!app.state.visualize().rows.is_sorted());
+            // Progress appears once, top right, in place of the file name.
+            let lines = screen(&mut app, 120, 14);
+            let file_name = fixture.0.file_name().unwrap().to_str().unwrap();
+            assert!(lines[1].contains("Sorting by score"), "{}", lines[1]);
+            assert!(!lines[1].contains(file_name), "{}", lines[1]);
+            assert!(!lines[13].contains("Sorting"), "{}", lines[13]);
+            finish_sort(&mut app);
+            let lines = screen(&mut app, 120, 14);
+            assert!(lines[1].contains(file_name), "{}", lines[1]);
+            assert!(!lines[1].contains("Sorting"), "{}", lines[1]);
+            assert_eq!(file_rows(&app), expected(0..ROWS, false));
+            // The view starts at the top of the new order: the smallest scores,
+            // not wherever the cursor's previous record landed (mid-column).
+            assert_eq!(app.state.vertical_offset(), 0);
+            assert_eq!(app.state.data_vertical_scroll(), 0);
+            assert_eq!(cursor_file_row(&app), expected(0..ROWS, false)[0]);
+
+            let lines = screen(&mut app, 120, 14);
+            assert!(lines[3].contains("score ▲"), "{}", lines[3]);
+            let score = ctx
+                .sample_data
+                .flattened_columns
+                .iter()
+                .position(|c| c == "score")
+                .unwrap();
+            let top: Vec<f64> = (0..app.state.visible_data_rows())
+                .map(|p| ctx.sample_data.loaded().rows[p][score].parse().unwrap())
+                .collect();
+            assert_eq!(top[0], 0.0, "{top:?}");
+            assert!(top.is_sorted(), "{top:?}");
+            assert!(lines[13].contains("^ ▲ score"), "{}", lines[13]);
+            // The gutter and the window show file rows in sorted order.
+            let scroll = app.state.data_vertical_scroll();
+            let first = expected(0..ROWS, false)[scroll];
+            assert!(
+                lines[5]
+                    .trim_start()
+                    .starts_with(&format!("{} ", first + 1))
+            );
+            let window = ctx.sample_data.loaded();
+            for position in scroll..scroll + app.state.visible_data_rows() {
+                let row = &window.rows[position - window.start];
+                assert_eq!(
+                    row[0],
+                    app.state
+                        .visualize()
+                        .rows
+                        .file_row(position)
+                        .unwrap()
+                        .to_string()
+                );
+            }
+            drop(window);
+
+            // `:n` names a file row, wherever the sort put it.
+            app.handle_key_event(KeyCode::Char(':').into());
+            for c in "4001".chars() {
+                app.handle_key_event(KeyCode::Char(c).into());
+            }
+            app.handle_key_event(KeyCode::Enter.into());
+            assert_eq!(cursor_file_row(&app), 4000);
+
+            press_sort(&mut app);
+            finish_sort(&mut app);
+            assert_eq!(file_rows(&app), expected(0..ROWS, true));
+            assert_eq!(app.state.vertical_offset(), 0);
+            assert!(screen(&mut app, 120, 14)[3].contains("score ▼"));
+            assert_eq!(ctx.sample_data.loaded().rows[0][score], "999.0");
+
+            // Off is instant and returns to the top of file order.
+            app.state
+                .jump_to_row(50, app.state.visible_data_rows(), ROWS);
+            press_sort(&mut app);
+            assert!(!app.sort_worker.is_running());
+            assert_eq!(app.state.visualize().rows, RowIndex::All);
+            assert_eq!(app.state.visualize().sort, None);
+            assert_eq!(app.state.vertical_offset(), 0);
+            let lines = screen(&mut app, 120, 14);
+            assert!(!lines[3].contains('▲') && !lines[3].contains('▼'));
+        }
+
+        #[test]
+        fn a_sort_finishing_on_another_tab_does_not_scroll_that_tab() {
+            let fixture = fixture();
+            let ctx = ParquetCtx::from_file(fixture.0.to_str().unwrap()).unwrap();
+            let mut app = App::new(&ctx);
+            select_column(&mut app, 1);
+            press_sort(&mut app);
+            app.handle_key_event(KeyCode::Tab.into());
+            app.state.down();
+            app.state.down();
+            finish_sort(&mut app);
+            assert!(app.state.visualize().rows.is_sorted());
+            assert_eq!(app.state.vertical_offset(), 2);
+        }
+
+        #[test]
+        fn filters_narrow_a_sorted_view_in_place_and_clearing_them_resorts_every_row() {
+            let fixture = fixture();
+            let ctx = ParquetCtx::from_file(fixture.0.to_str().unwrap()).unwrap();
+            let mut app = App::new(&ctx);
+            app.prepare_viewport(Size::new(120, 14));
+            select_column(&mut app, 1);
+            press_sort(&mut app);
+            finish_sort(&mut app);
+
+            // The sort is kept by name while its column is hidden.
+            set_column_filter(&mut app, "^id$");
+            submit_row_filter(&mut app, "[05]$");
+            // The sorted rows stay on screen until the filter ends.
+            assert!(app.state.visualize().rows.is_sorted());
+            assert_eq!(app.state.visualize().rows.len(ROWS), ROWS);
+            finish_filter(&mut app);
+            let fives = (0..ROWS).filter(|r| r % 5 == 0);
+            assert_eq!(file_rows(&app), expected(fives.clone(), false));
+            assert!(!app.sort_worker.is_running());
+            let footer = footer_at(&app, 120).0;
+            assert!(footer.contains("^ ▲ score"), "{footer}");
+
+            // A further filter narrows again; find walks the sorted order.
+            submit_row_filter(&mut app, "0$");
+            finish_filter(&mut app);
+            let tens: Vec<usize> = expected((0..ROWS).filter(|r| r % 10 == 0), false);
+            assert_eq!(file_rows(&app), tens);
+            app.state
+                .jump_to_row(0, app.state.visible_data_rows(), tens.len());
+            set_search(&mut app, "^(20|4000)$");
+            finish_search(&mut app);
+            let first = tens.iter().position(|&r| r == 20 || r == 4000).unwrap();
+            assert_eq!(app.state.vertical_offset(), first);
+            app.handle_key_event(KeyCode::Char('n').into());
+            finish_search(&mut app);
+            let second = tens
+                .iter()
+                .enumerate()
+                .position(|(p, &r)| p != first && (r == 20 || r == 4000))
+                .unwrap();
+            assert_eq!(app.state.vertical_offset(), second);
+
+            // Clearing filters cannot be derived from the permutation: re-sort.
+            submit_row_filter(&mut app, "");
+            assert_eq!(app.state.visualize().rows, RowIndex::All);
+            assert!(app.state.visualize().sort_running);
+            finish_sort(&mut app);
+            assert_eq!(file_rows(&app), expected(0..ROWS, false));
+        }
+
+        #[test]
+        fn stopping_a_filter_on_a_sorted_view_keeps_partial_matches_in_sorted_order() {
+            let fixture = fixture();
+            let ctx = ParquetCtx::from_file(fixture.0.to_str().unwrap()).unwrap();
+            let mut app = App::new(&ctx);
+            select_column(&mut app, 1);
+            press_sort(&mut app);
+            finish_sort(&mut app);
+            set_column_filter(&mut app, "^id$");
+            submit_row_filter(&mut app, ".");
+            let (worker, publish) = FilterWorker::test_stream();
+            app.filter_worker = worker;
+            publish(
+                2500,
+                WorkerEvent::Update(FilterUpdate {
+                    rows: [7, 3, 900].into_iter().collect(),
+                }),
+            );
+            app.poll_filter();
+            assert_eq!(app.state.visualize().rows.len(ROWS), ROWS);
+            assert!(
+                app.state
+                    .visualize()
+                    .filter_status
+                    .as_deref()
+                    .unwrap()
+                    .contains("3 matches so far")
+            );
+            let lines = screen(&mut app, 120, 14);
+            assert!(lines[1].contains("3 matches so far"), "{}", lines[1]);
+            assert!(!lines[13].contains("matches so far"), "{}", lines[13]);
+            // Sorting must wait for the filter.
+            press_sort(&mut app);
+            assert!(
+                app.state
+                    .toast()
+                    .unwrap()
+                    .message
+                    .starts_with("Wait for the row filter")
+            );
+            app.handle_key_event(KeyCode::Esc.into());
+            assert!(!app.filter_worker.is_running());
+            assert_eq!(file_rows(&app), expected([3, 7, 900].into_iter(), false));
+            assert!(app.state.visualize().row_results_incomplete);
+            assert!(!app.sort_worker.is_running());
+        }
+
+        #[test]
+        fn escape_cancels_a_running_sort_and_failures_keep_the_applied_order() {
+            let fixture = fixture();
+            let ctx = ParquetCtx::from_file(fixture.0.to_str().unwrap()).unwrap();
+            let mut app = App::new(&ctx);
+            select_column(&mut app, 1);
+            press_sort(&mut app);
+            let (worker, _publish) = SortWorker::test_stream();
+            app.sort_worker = worker;
+            assert_eq!(AppRenderView::from_app(&app).escape_action, Some("Cancel"));
+            app.handle_key_event(KeyCode::Esc.into());
+            assert!(!app.sort_worker.is_running());
+            assert_eq!(app.state.visualize().sort, None);
+            assert_eq!(app.state.toast().unwrap().message, "Sort cancelled");
+            assert_eq!(app.state.visualize().rows, RowIndex::All);
+
+            press_sort(&mut app);
+            finish_sort(&mut app);
+            press_sort(&mut app);
+            let (worker, _publish) = SortWorker::test_stream();
+            app.sort_worker = worker;
+            app.handle_key_event(KeyCode::Esc.into());
+            // Cancelling a re-sort leaves the previous sort on screen and in
+            // the footer.
+            assert_eq!(
+                app.state.visualize().sort.as_ref().map(|s| s.dir),
+                Some(SortDir::Ascending)
+            );
+            assert_eq!(file_rows(&app), expected(0..ROWS, false));
+
+            // A nested column cannot be sorted; the previous sort stays.
+            select_column(&mut app, 3);
+            press_sort(&mut app);
+            finish_sort(&mut app);
+            assert_eq!(
+                app.state
+                    .visualize()
+                    .sort
+                    .as_ref()
+                    .map(|s| s.column.as_str()),
+                Some("score")
+            );
+            assert_eq!(file_rows(&app), expected(0..ROWS, false));
+            let status = app.state.visualize().sort_status.clone().unwrap();
+            assert!(status.starts_with("Sort failed: Cannot sort by nested column 'tags'"));
+            assert!(footer_at(&app, 160).0.contains("Sort failed"));
+        }
     }
 }

@@ -65,7 +65,7 @@ pub(crate) type FilterWorker = Worker<FilterRequest>;
 
 /// Sparse prior results can skip pages as well as whole row groups. Cap the
 /// selector list; dense/fragmented groups fall back to a bounded batch scan.
-fn sparse_selection(
+pub(crate) fn sparse_selection(
     rows: &RoaringTreemap,
     start: usize,
     end: usize,
@@ -111,6 +111,9 @@ impl Task for FilterRequest {
         _: &mut (),
         publish: &mut dyn FnMut(FilterUpdate) -> bool,
     ) -> Result<FilterResult, String> {
+        // A sorted view filters its underlying set; the caller re-applies the
+        // sort order to the result.
+        let candidates = self.rows.unsorted();
         let mut matches = RoaringTreemap::new();
         let mut delta = RoaringTreemap::new();
         let mut last_publish = Instant::now();
@@ -121,7 +124,7 @@ impl Task for FilterRequest {
         };
         if cancel.load(Ordering::Relaxed)
             || self.columns.is_empty()
-            || matches!(&self.rows, RowIndex::Filtered(rows) if rows.is_empty())
+            || matches!(&candidates, RowIndex::Filtered(rows) if rows.is_empty())
         {
             return Ok(result(matches));
         }
@@ -136,7 +139,7 @@ impl Task for FilterRequest {
                 return Ok(result(matches));
             }
             let end = start + rg.num_rows() as usize;
-            if let RowIndex::Filtered(rows) = &self.rows
+            if let RowIndex::Filtered(rows) = &candidates
                 && rows.range_cardinality(start as u64..end as u64) == 0
             {
                 start = end;
@@ -148,11 +151,11 @@ impl Task for FilterRequest {
                 metadata.clone(),
             )
             .with_row_groups(vec![group]);
-            let selection = match &self.rows {
+            let selection = match &candidates {
                 RowIndex::Filtered(rows) => sparse_selection(rows, start, end, cancel),
-                RowIndex::All => None,
+                RowIndex::All | RowIndex::Sorted(_) => None,
             };
-            let mut selected_ids = match (&self.rows, &selection) {
+            let mut selected_ids = match (&candidates, &selection) {
                 (RowIndex::Filtered(rows), Some(_)) => {
                     let mut iter = rows.iter();
                     iter.advance_to(start as u64);
@@ -184,8 +187,8 @@ impl Task for FilterRequest {
                     if let Some(ids) = &mut selected_ids {
                         file_row = ids.next().ok_or("Unable to map filtered row")? as usize;
                     }
-                    let eligible = match &self.rows {
-                        RowIndex::All => true,
+                    let eligible = match &candidates {
+                        RowIndex::All | RowIndex::Sorted(_) => true,
                         RowIndex::Filtered(rows) => rows.contains(file_row as u64),
                     };
                     if eligible {

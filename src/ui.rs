@@ -288,12 +288,23 @@ impl<'a> AppWidget<'a> {
             .render(area, buf);
     }
 
-    fn render_tabs_view(&self, area: Rect, buf: &mut Buffer) {
+    /// Progress of the running background job, if any. It is shown in one
+    /// place only: the top-right of the header, in place of the file name.
+    fn loading_status(&self) -> Option<&str> {
         let visualize = self.0.state().visualize();
-        let status = visualize
-            .filter_running
-            .then_some(visualize.filter_status.as_deref())
-            .flatten();
+        if visualize.filter_running {
+            visualize.filter_status.as_deref()
+        } else if visualize.sort_running {
+            visualize.sort_status.as_deref()
+        } else if self.0.search_running {
+            visualize.search_status.as_deref()
+        } else {
+            None
+        }
+    }
+
+    fn render_tabs_view(&self, area: Rect, buf: &mut Buffer) {
+        let status = self.loading_status();
         render_tabs_header_with_status(self.0.tabs(), self.0.file_name(), status, area, buf);
     }
 
@@ -367,7 +378,31 @@ impl<'a> AppWidget<'a> {
                 color: Color::Cyan,
             });
         }
-        if let Some(status) = &visualize.filter_status {
+        // Progress belongs to the header; the footer keeps only outcomes
+        // such as partial results or failures.
+        if let Some(status) = visualize
+            .filter_status
+            .as_ref()
+            .filter(|_| !visualize.filter_running)
+        {
+            items.push(FooterItem {
+                label: String::new(),
+                value: status,
+                color: Color::Yellow,
+            });
+        }
+        if let Some(spec) = &visualize.sort {
+            items.push(FooterItem {
+                label: format!("^ {} ", spec.arrow()),
+                value: &spec.column,
+                color: Color::Cyan,
+            });
+        }
+        if let Some(status) = visualize
+            .sort_status
+            .as_ref()
+            .filter(|_| !visualize.sort_running)
+        {
             items.push(FooterItem {
                 label: String::new(),
                 value: status,
@@ -393,6 +428,7 @@ impl<'a> AppWidget<'a> {
             });
         }
         if visualize.search.is_some()
+            && !self.0.search_running
             && let Some(status) = &visualize.search_status
         {
             items.push(FooterItem {
@@ -552,26 +588,23 @@ fn render_tabs_header_with_status(
     block.render(area, buf);
 
     // Reserve the tabs and a gap before giving the path any remaining space.
+    // While a job runs, its progress takes the file name's place.
     let available_width = usize::from(inner_area.width).saturating_sub(tabs.content_width() + 1);
-    let status_line = Line::from(status.unwrap_or("")).yellow();
-    let status_width = status_line.width().min(available_width) as u16;
-    let gap = u16::from(status_width > 0 && available_width > usize::from(status_width));
-    let file_name_line = Line::from(file_name).green().right_aligned();
-    let file_name_width = file_name_line
-        .width()
-        .min(available_width.saturating_sub(usize::from(status_width + gap)))
-        as u16;
-    let [tabs_area, file_name_area, _, status_area] = Layout::horizontal([
-        Constraint::Fill(1),
-        Constraint::Length(file_name_width),
-        Constraint::Length(gap),
-        Constraint::Length(status_width),
-    ])
-    .areas(inner_area);
+    let status = status.filter(|status| !status.is_empty());
+    let (text, color) = status.map_or((file_name, Color::Green), |s| (s, Color::Yellow));
+    let file_name_line = Line::from(text).fg(color).right_aligned();
+    let file_name_width = file_name_line.width().min(available_width) as u16;
+    let [tabs_area, file_name_area] =
+        Layout::horizontal([Constraint::Fill(1), Constraint::Length(file_name_width)])
+            .areas(inner_area);
     tabs.render_content(tabs_area, buf);
-    status_line.render(status_area, buf);
 
-    if file_name_line.width() > usize::from(file_name_width) && file_name_width > 0 {
+    if status.is_some() {
+        // Keep the start of progress text ("⠋ 12 matches…"), clipping its end.
+        Line::from(truncate_cell(text, file_name_width).into_owned())
+            .fg(color)
+            .render(file_name_area, buf);
+    } else if file_name_line.width() > usize::from(file_name_width) && file_name_width > 0 {
         let [ellipsis_area, suffix_area] =
             Layout::horizontal([Constraint::Length(1), Constraint::Fill(1)]).areas(file_name_area);
         "…".green().render(ellipsis_area, buf);
@@ -707,6 +740,12 @@ mod tests {
                 let line: String = (0..width).map(|x| buf[(x, 1)].symbol()).collect();
                 assert!(line.contains("⠋ Filter 2000/6005"), "{line}");
                 assert!(line.contains("Visualize"), "{line}");
+                // Progress replaces the file name, flush right.
+                assert!(!line.contains("/very/long"), "{line}");
+                assert!(
+                    line.trim_end_matches('│').trim_end().ends_with("0.1s"),
+                    "{line}"
+                );
             }
         }
     }

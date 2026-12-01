@@ -209,6 +209,18 @@ impl<'a> DataTable<'a> {
         self
     }
 
+    /// The direction arrow for `column` if the rows on screen are sorted by it.
+    fn sort_arrow(&self, column: usize) -> Option<char> {
+        match self.rows {
+            Some(crate::view::RowIndex::Sorted(sorted))
+                if self.data.flattened_columns.get(column) == Some(&sorted.column) =>
+            {
+                Some(crate::tabs::visualize::sort::arrow(sorted.descending))
+            }
+            _ => None,
+        }
+    }
+
     fn source_columns(&self) -> impl Iterator<Item = usize> + '_ {
         (0..self.column_count())
             .map(|index| self.projection.map_or(index, |indices| indices[index]))
@@ -311,11 +323,21 @@ impl<'a> DataTable<'a> {
     fn row_num_digits(&self, area_height: u16) -> u16 {
         let height = Self::visible_rows(area_height);
         if let Some(index) = self.rows {
+            let len = index.len(self.data.total_rows);
             let last = self
                 .vertical_scroll
                 .saturating_add(usize::from(height).saturating_sub(1))
-                .min(index.len(self.data.total_rows).saturating_sub(1));
-            let file_row = index.file_row(last).unwrap_or(0);
+                .min(len.saturating_sub(1));
+            // Filtered file rows ascend, so the last is the widest. A sorted
+            // view's are in any order: take the widest on screen.
+            let file_row = if index.is_sorted() {
+                (self.vertical_scroll.min(last)..=last)
+                    .filter_map(|position| index.file_row(position))
+                    .max()
+                    .unwrap_or(0)
+            } else {
+                index.file_row(last).unwrap_or(0)
+            };
             row_num_digits(file_row, 1, self.data.total_rows)
         } else {
             row_num_digits(self.vertical_scroll, height, self.data.total_rows)
@@ -358,7 +380,13 @@ impl<'a> DataTable<'a> {
 
         for col_idx in self.source_columns() {
             let header = &self.data.flattened_columns[col_idx];
-            let mut max_width = capped_width(header, MAX_COLUMN_WIDTH);
+            let arrow_width = if self.sort_arrow(col_idx).is_some() {
+                2
+            } else {
+                0
+            };
+            let mut max_width =
+                (capped_width(header, MAX_COLUMN_WIDTH) + arrow_width).min(MAX_COLUMN_WIDTH);
 
             // Check content width for this column
             for row in visible_rows {
@@ -441,8 +469,18 @@ impl<'a> DataTable<'a> {
                 break;
             }
 
+            let visible_column = self.horizontal_scroll + column_idx;
+            let source_column = self
+                .projection
+                .map_or(visible_column, |indices| indices[visible_column]);
             let effective_width = width.saturating_sub(NUM_SPACES_BETWEEN_COLUMNS);
-            let truncated = truncate_cell(header, effective_width);
+            let truncated = match self.sort_arrow(source_column) {
+                Some(arrow) => Cow::Owned(format!(
+                    "{} {arrow}",
+                    truncate_cell(header, effective_width.saturating_sub(2))
+                )),
+                None => truncate_cell(header, effective_width),
+            };
             let padding = usize::from(width).saturating_sub(Span::raw(truncated.as_ref()).width());
 
             let mut style = ratatui::style::Style::default()
